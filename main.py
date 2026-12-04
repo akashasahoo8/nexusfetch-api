@@ -42,7 +42,11 @@ def is_safe_url(url: str) -> bool:
 
 @app.get("/")
 def health_check():
-    return {"status": "online", "service": "NexusFetch AI + Suno Engine"}
+    return {
+        "status": "online",
+        "proxy_active": bool(PROXY_URL),
+        "service": "NexusFetch AI + Suno CloudFront Engine"
+    }
 
 @app.get("/api/inspect")
 async def inspect_url(url: str):
@@ -55,43 +59,49 @@ async def inspect_url(url: str):
 
     async with httpx.AsyncClient(**client_kwargs) as client:
         try:
-            # SPECIAL HANDLER: Suno.com Links
+            # 1. SPECIAL HANDLER: Suno.com Links (Extracts CloudFront M4A / CDN MP3 + Song Title)
             if "suno.com" in urlparse(url).netloc.lower():
                 res = await client.get(url)
                 final_url = str(res.url)
                 html_text = res.text
                 soup = BeautifulSoup(html_text, "html.parser")
 
-                # Song Title nikalna
                 og_title = soup.find("meta", property="og:title")
                 raw_title = og_title["content"] if og_title and og_title.get("content") else "Suno_Song"
                 clean_title = re.sub(r'[^\w\s-]', '', raw_title).strip().replace(" ", "_") or "Suno_Song"
 
-                # 1. Check og:audio meta tag
-                og_audio = soup.find("meta", property="og:audio")
-                if og_audio and og_audio.get("content"):
+                # Extract direct CloudFront .m4a or .mp3 audio URL embedded in Suno page
+                media_match = re.search(
+                    r'https://[a-zA-Z0-9.-]+\.(?:cloudfront\.net|suno\.ai)/[^"\\\s]+\.(?:m4a|mp3)',
+                    html_text
+                )
+                if media_match:
+                    audio_url = media_match.group(0)
+                    ext = "m4a" if audio_url.endswith(".m4a") else "mp3"
                     return {
                         "mode": "suno_audio",
-                        "filename": f"{clean_title}.mp3",
-                        "content_type": "audio/mpeg",
+                        "filename": f"{clean_title}.{ext}",
+                        "content_type": "audio/mp4" if ext == "m4a" else "audio/mpeg",
                         "size_bytes": "Auto-Stream",
-                        "direct_url": og_audio["content"]
+                        "direct_url": audio_url
                     }
 
-                # 2. Extract Song UUID from URL or HTML and build Suno CDN MP3 link
-                uuid_match = re.search(r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})', final_url + " " + html_text)
+                # Fallback UUID extraction for Suno
+                uuid_match = re.search(
+                    r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
+                    final_url + " " + html_text
+                )
                 if uuid_match:
                     song_id = uuid_match.group(1)
-                    cdn_mp3 = f"https://cdn1.suno.ai/{song_id}.mp3"
                     return {
                         "mode": "suno_cdn",
-                        "filename": f"{clean_title}.mp3",
-                        "content_type": "audio/mpeg",
+                        "filename": f"{clean_title}.m4a",
+                        "content_type": "audio/mp4",
                         "size_bytes": "Auto-Stream",
-                        "direct_url": cdn_mp3
+                        "direct_url": f"https://d2lwuy8qc234o3.cloudfront.net/1/clip/{song_id}.m4a"
                     }
 
-            # Standard Direct File Check
+            # 2. Direct File Check (.mp3, .m4a, .mp4, .pdf, .apk, .zip, images)
             content_type = ""
             content_length = "Unknown"
             try:
@@ -117,30 +127,45 @@ async def inspect_url(url: str):
                     "direct_url": url
                 }
 
-            # yt-dlp Fallback for other public media
+            # 3. Media Extraction Fallback via yt-dlp
             try:
-                ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "format": "best"}
+                ydl_opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "format": "best",
+                    "http_headers": HEADERS,
+                }
                 if PROXY_URL:
                     ydl_opts["proxy"] = PROXY_URL
+
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(url, download=False)
-                    if info and info.get("url"):
-                        ext = info.get("ext", "mp4")
-                        title = re.sub(r'[^\w\s-]', '', info.get("title", "media_file")).strip() or "media_file"
-                        return {
-                            "mode": "media",
-                            "filename": f"{title}.{ext}",
-                            "content_type": f"video/{ext}" if ext == "mp4" else f"audio/{ext}",
-                            "size_bytes": info.get("filesize") or "Stream",
-                            "direct_url": info["url"]
-                        }
+                    if info:
+                        media_url = info.get("url")
+                        if not media_url and info.get("formats"):
+                            for f in reversed(info["formats"]):
+                                if f.get("url") and f.get("acodec") != "none":
+                                    media_url = f["url"]
+                                    break
+                        if media_url:
+                            ext = info.get("ext", "mp4")
+                            title = re.sub(r'[^\w\s-]', '', info.get("title", "media_file")).strip() or "media_file"
+                            return {
+                                "mode": "media",
+                                "filename": f"{title}.{ext}",
+                                "content_type": f"video/{ext}" if ext == "mp4" else f"audio/{ext}",
+                                "size_bytes": info.get("filesize") or info.get("filesize_approx") or "Stream",
+                                "direct_url": media_url
+                            }
             except Exception:
                 pass
 
-            # Webpage OG Meta Fallback
+            # 4. Webpage Deep Scan (Audio, Video, OG Meta)
             page_res = await client.get(url)
             soup = BeautifulSoup(page_res.text, "html.parser")
-            for meta_prop in ["og:audio", "og:video", "og:image"]:
+
+            for meta_prop in ["og:audio", "og:video", "og:video:url", "og:image"]:
                 meta = soup.find("meta", property=meta_prop)
                 if meta and meta.get("content"):
                     asset_url = urljoin(url, meta["content"])
@@ -183,8 +208,8 @@ async def stream_download(url: str, filename: str = "download_file"):
         await client.aclose()
         raise HTTPException(status_code=400, detail=f"Stream error: {str(e)}")
 
-    content_type = r.headers.get("content-type", "audio/mpeg")
-    safe_name = os.path.basename(filename) or "suno_track.mp3"
+    content_type = r.headers.get("content-type", "application/octet-stream")
+    safe_name = os.path.basename(filename) or "download_file"
 
     async def iterfile():
         try:
