@@ -13,7 +13,7 @@ import re
 import subprocess
 import tempfile
 
-app = FastAPI(title="NexusFetch AI Pro Engine")
+app = FastAPI(title="NexusFetch AI Auto-Auth Engine")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,21 +25,37 @@ app.add_middleware(
 PROXY_URL = os.getenv("PROXY_URL", "").strip() or None
 SESSION_COOKIE = os.getenv("SESSION_COOKIE", "").strip() or None
 
-def get_headers() -> dict:
-    headers = {
+async def get_fresh_suno_jwt(client: httpx.AsyncClient) -> str | None:
+    """Long-lived __client cookie se har baar fresh __session JWT token nikalta hai."""
+    if not SESSION_COOKIE:
+        return None
+    if "__client=" in SESSION_COOKIE:
+        client_token = SESSION_COOKIE.split("__client=")[1].split(";")[0].strip()
+        try:
+            r = await client.get(
+                "https://auth.suno.com/v1/client?_clerk_js_version=5.35.0",
+                headers={"Cookie": f"__client={client_token}", "Origin": "https://suno.com"}
+            )
+            if r.status_code == 200:
+                data = r.json()
+                sessions = data.get("response", {}).get("sessions", [])
+                if sessions and sessions[0].get("last_active_token", {}).get("jwt"):
+                    return sessions[0]["last_active_token"]["jwt"]
+        except Exception:
+            pass
+    if "__session=" in SESSION_COOKIE:
+        return SESSION_COOKIE.split("__session=")[1].split(";")[0].strip()
+    if SESSION_COOKIE.startswith("eyJ"):
+        return SESSION_COOKIE
+    return None
+
+def base_headers() -> dict:
+    return {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "*/*",
         "Referer": "https://suno.com/",
         "Origin": "https://suno.com",
     }
-    if SESSION_COOKIE:
-        headers["Cookie"] = SESSION_COOKIE
-        if "__session=" in SESSION_COOKIE:
-            jwt = SESSION_COOKIE.split("__session=")[1].split(";")[0].strip()
-            headers["Authorization"] = f"Bearer {jwt}"
-        elif SESSION_COOKIE.startswith("eyJ"):
-            headers["Authorization"] = f"Bearer {SESSION_COOKIE}"
-    return headers
 
 def is_safe_url(url: str) -> bool:
     try:
@@ -64,9 +80,8 @@ def cleanup_files(*paths):
 def health_check():
     return {
         "status": "online",
-        "session_cookie_loaded": bool(SESSION_COOKIE),
-        "proxy_enabled": bool(PROXY_URL),
-        "service": "NexusFetch AI Suno Bearer + FFmpeg Engine"
+        "auto_auth_ready": bool(SESSION_COOKIE and "__client=" in SESSION_COOKIE),
+        "service": "NexusFetch AI Auto-Refresh Suno Engine"
     }
 
 @app.get("/api/inspect")
@@ -74,13 +89,12 @@ async def inspect_url(url: str):
     if not is_safe_url(url):
         raise HTTPException(status_code=400, detail="Invalid URL.")
 
-    client_kwargs = {"follow_redirects": True, "timeout": 20.0, "headers": get_headers()}
+    client_kwargs = {"follow_redirects": True, "timeout": 20.0, "headers": base_headers()}
     if PROXY_URL:
         client_kwargs["proxies"] = PROXY_URL
 
     async with httpx.AsyncClient(**client_kwargs) as client:
         try:
-            # 1. Suno.com Links
             if "suno.com" in urlparse(url).netloc.lower():
                 res = await client.get(url)
                 final_url = str(res.url)
@@ -95,41 +109,39 @@ async def inspect_url(url: str):
                     r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
                     final_url + " " + html_text
                 )
-                if uuid_match:
-                    song_id = uuid_match.group(1)
-                    # Call Suno Studio API with Bearer Authorization
-                    api_res = await client.get(f"https://studio-api.prod.suno.com/api/clip/{song_id}")
-                    if api_res.status_code == 200:
-                        clip = api_res.json()
-                        audio_url = clip.get("audio_url")
-                        if (not audio_url or "forbidden" in audio_url) and clip.get("media_urls"):
-                            audio_url = clip["media_urls"][0].get("url")
-                        if audio_url and "forbidden" not in audio_url:
-                            return {
-                                "mode": "suno_unlocked",
-                                "filename": f"{clean_title}.mp3",
-                                "content_type": "audio/mpeg",
-                                "size_bytes": "Suno Studio Audio",
-                                "direct_url": audio_url
-                            }
+                if not uuid_match:
+                    raise HTTPException(status_code=404, detail="Suno song ID nahi mili.")
 
-                # HTML fallback scan
-                media_match = re.search(
-                    r'https://[a-zA-Z0-9.-]+\.(?:cloudfront\.net|suno\.ai)/[^"\\\s]+\.(?:m4a|mp3)',
-                    html_text
+                song_id = uuid_match.group(1)
+                jwt = await get_fresh_suno_jwt(client)
+                auth_headers = base_headers()
+                if jwt:
+                    auth_headers["Authorization"] = f"Bearer {jwt}"
+
+                api_res = await client.get(
+                    f"https://studio-api.prod.suno.com/api/clip/{song_id}",
+                    headers=auth_headers
                 )
-                if media_match:
-                    return {
-                        "mode": "suno_stream",
-                        "filename": f"{clean_title}.mp3",
-                        "content_type": "audio/mpeg",
-                        "size_bytes": "Suno Stream",
-                        "direct_url": media_match.group(0)
-                    }
+                if api_res.status_code == 200:
+                    clip = api_res.json()
+                    audio_url = clip.get("audio_url")
+                    if (not audio_url or "forbidden" in audio_url) and clip.get("media_urls"):
+                        audio_url = clip["media_urls"][0].get("url")
+                    if audio_url and "forbidden" not in audio_url:
+                        return {
+                            "mode": "suno_unlocked",
+                            "filename": f"{clean_title}.mp3",
+                            "content_type": "audio/mpeg",
+                            "size_bytes": "Suno Studio Audio",
+                            "direct_url": audio_url
+                        }
 
-                raise HTTPException(status_code=404, detail="Suno song audio nahi mila.")
+                raise HTTPException(
+                    status_code=401,
+                    detail="Suno session verify nahi hui. DevTools -> Application -> Cookies -> https://auth.suno.com se '__client' copy karke Render ke SESSION_COOKIE mein '__client=...' save karein."
+                )
 
-            # 2. Direct File Check
+            # Direct File Check
             content_type = ""
             content_length = "Unknown"
             try:
@@ -155,7 +167,7 @@ async def inspect_url(url: str):
                     "direct_url": url
                 }
 
-            # 3. yt-dlp Fallback
+            # yt-dlp Fallback
             try:
                 ydl_opts = {"quiet": True, "no_warnings": True, "skip_download": True, "format": "best"}
                 if PROXY_URL:
@@ -187,14 +199,13 @@ async def stream_download(url: str, filename: str = "download_file"):
     if not is_safe_url(url):
         raise HTTPException(status_code=400, detail="Invalid URL.")
 
-    client_kwargs = {"follow_redirects": True, "timeout": 60.0, "headers": get_headers()}
+    client_kwargs = {"follow_redirects": True, "timeout": 60.0, "headers": base_headers()}
     if PROXY_URL:
         client_kwargs["proxies"] = PROXY_URL
 
     base_name = os.path.splitext(os.path.basename(filename))[0] or "download_file"
     orig_ext = os.path.splitext(os.path.basename(filename))[1] or ""
 
-    # Convert .m4a (Opus) streams to playable 320kbps MP3 via FFmpeg
     if ".m4a" in url.lower():
         tmp_in = tempfile.NamedTemporaryFile(delete=False, suffix=".m4a").name
         tmp_out = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3").name
@@ -203,10 +214,7 @@ async def stream_download(url: str, filename: str = "download_file"):
                 r = await client.get(url)
                 if r.status_code >= 400 or len(r.content) < 5000:
                     cleanup_files(tmp_in, tmp_out)
-                    raise HTTPException(
-                        status_code=401,
-                        detail="Suno ne audio block kiya (0 bytes). Chrome DevTools -> Application -> Cookies se '__session' token copy karke Render ke SESSION_COOKIE mein update karein."
-                    )
+                    raise HTTPException(status_code=400, detail="Audio fetch failed (empty response).")
                 with open(tmp_in, "wb") as f:
                     f.write(r.content)
 
@@ -236,7 +244,6 @@ async def stream_download(url: str, filename: str = "download_file"):
             cleanup_files(tmp_in, tmp_out)
             raise HTTPException(status_code=500, detail=f"Audio error: {str(e)}")
 
-    # Standard streaming for all other files
     safe_name = f"{base_name}{orig_ext}" if orig_ext else base_name
     client = httpx.AsyncClient(**client_kwargs)
     try:
