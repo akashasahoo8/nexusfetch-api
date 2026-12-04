@@ -3,3 +3,4 @@ uvicorn==0.30.6
 httpx==0.27.2
 yt-dlp
 beautifulsoup4==4.12.3
+playwright==1.48.0
