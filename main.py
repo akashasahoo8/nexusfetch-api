@@ -1,7 +1,6 @@
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, FileResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import StreamingResponse
 import httpx
 import yt_dlp
 from bs4 import BeautifulSoup
@@ -10,8 +9,6 @@ import ipaddress
 import socket
 import os
 import re
-import subprocess
-import tempfile
 
 app = FastAPI(title="NexusFetch AI Pro Engine")
 
@@ -28,8 +25,6 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
     "Accept": "*/*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://suno.com/",
-    "Origin": "https://suno.com"
 }
 
 def is_safe_url(url: str) -> bool:
@@ -45,17 +40,9 @@ def is_safe_url(url: str) -> bool:
     except Exception:
         return False
 
-def cleanup_files(*paths):
-    for p in paths:
-        try:
-            if p and os.path.exists(p):
-                os.remove(p)
-        except Exception:
-            pass
-
 @app.get("/")
 def health_check():
-    return {"status": "online", "service": "NexusFetch AI + Universal MP3 Converter"}
+    return {"status": "online", "service": "NexusFetch AI + Suno Direct MP3 Engine"}
 
 @app.get("/api/inspect")
 async def inspect_url(url: str):
@@ -68,7 +55,7 @@ async def inspect_url(url: str):
 
     async with httpx.AsyncClient(**client_kwargs) as client:
         try:
-            # 1. Suno.com Links -> Always output universal .mp3 filename
+            # 1. Suno.com Links -> Extract Song UUID & use public cdn1.suno.ai MP3
             if "suno.com" in urlparse(url).netloc.lower():
                 res = await client.get(url)
                 final_url = str(res.url)
@@ -79,32 +66,37 @@ async def inspect_url(url: str):
                 raw_title = og_title["content"] if og_title and og_title.get("content") else "Suno_Song"
                 clean_title = re.sub(r'[^\w\s-]', '', raw_title).strip().replace(" ", "_") or "Suno_Song"
 
-                media_match = re.search(
-                    r'https://[a-zA-Z0-9.-]+\.(?:cloudfront\.net|suno\.ai)/[^"\\\s]+\.(?:m4a|mp3)',
-                    html_text
-                )
-                if media_match:
-                    return {
-                        "mode": "suno_mp3",
-                        "filename": f"{clean_title}.mp3",
-                        "content_type": "audio/mpeg",
-                        "size_bytes": "320kbps MP3",
-                        "direct_url": media_match.group(0)
-                    }
-
                 uuid_match = re.search(
                     r'([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})',
                     final_url + " " + html_text
                 )
-                if uuid_match:
-                    song_id = uuid_match.group(1)
-                    return {
-                        "mode": "suno_mp3",
-                        "filename": f"{clean_title}.mp3",
-                        "content_type": "audio/mpeg",
-                        "size_bytes": "320kbps MP3",
-                        "direct_url": f"https://d2lwuy8qc234o3.cloudfront.net/1/clip/{song_id}.m4a"
-                    }
+                if not uuid_match:
+                    raise HTTPException(status_code=404, detail="Suno song ID nahi mili.")
+
+                song_id = uuid_match.group(1)
+                candidate_urls = [
+                    f"https://cdn1.suno.ai/{song_id}.mp3",
+                    f"https://cdn2.suno.ai/{song_id}.mp3",
+                ]
+
+                for mp3_url in candidate_urls:
+                    try:
+                        check = await client.head(mp3_url)
+                        if check.status_code == 200 and "audio" in check.headers.get("content-type", "").lower():
+                            return {
+                                "mode": "suno_mp3",
+                                "filename": f"{clean_title}.mp3",
+                                "content_type": "audio/mpeg",
+                                "size_bytes": check.headers.get("content-length", "MP3 Audio"),
+                                "direct_url": mp3_url
+                            }
+                    except Exception:
+                        continue
+
+                raise HTTPException(
+                    status_code=403,
+                    detail="Ye Suno song abhi Private/Unpublished hai ya iska public MP3 CDN available nahi hai. Suno par song ko Publish karke try karein."
+                )
 
             # 2. Direct File Check
             content_type = ""
@@ -168,41 +160,6 @@ async def stream_download(url: str, filename: str = "download_file"):
     if PROXY_URL:
         client_kwargs["proxies"] = PROXY_URL
 
-    safe_name = os.path.basename(filename) or "download_file"
-
-    # If Suno .m4a source is requested as .mp3, convert via FFmpeg so every phone player opens it
-    if url.lower().endswith(".m4a") and safe_name.lower().endswith(".mp3"):
-        tmp_in = tempfile.NamedTemporaryFile(delete=False, suffix=".m4a").name
-        tmp_out = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3").name
-        try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                r = await client.get(url)
-                if r.status_code >= 400 or len(r.content) < 1024:
-                    cleanup_files(tmp_in, tmp_out)
-                    raise HTTPException(status_code=400, detail=f"Audio fetch failed (HTTP {r.status_code}).")
-                with open(tmp_in, "wb") as f:
-                    f.write(r.content)
-
-            subprocess.run(
-                ["ffmpeg", "-y", "-i", tmp_in, "-vn", "-ar", "44100", "-ac", "2", "-b:a", "320k", tmp_out],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-
-            return FileResponse(
-                path=tmp_out,
-                media_type="audio/mpeg",
-                filename=safe_name,
-                background=BackgroundTask(cleanup_files, tmp_in, tmp_out)
-            )
-        except HTTPException:
-            raise
-        except Exception as e:
-            cleanup_files(tmp_in, tmp_out)
-            raise HTTPException(status_code=500, detail=f"MP3 conversion error: {str(e)}")
-
-    # Standard streaming for all other files
     client = httpx.AsyncClient(**client_kwargs)
     try:
         req = client.build_request("GET", url)
@@ -217,7 +174,8 @@ async def stream_download(url: str, filename: str = "download_file"):
         await client.aclose()
         raise HTTPException(status_code=400, detail=f"Stream error: {str(e)}")
 
-    content_type = r.headers.get("content-type", "application/octet-stream")
+    content_type = r.headers.get("content-type", "audio/mpeg")
+    safe_name = os.path.basename(filename) or "download_file"
 
     async def iterfile():
         try:
